@@ -958,3 +958,332 @@ static int timedwait_deadline_check(lowlat_cond_t *c, uint64_t old_seq,
     }
     return -1;
 }
+
+static int timedwait_process_futex(lowlat_cond_t *c, uint64_t old_seq,
+                                    uint32_t *old_futex, int futex_ret)
+{
+    if (futex_ret == 0) {
+        if (atomic_load_explicit(&c->signal_seq, memory_order_acquire) != old_seq) {
+            LOWLAT_COND_DEBUG_EVENT('W', "futex woke, seq changed");
+            return 0;
+        }
+        LOWLAT_COND_DEBUG_EVENT('s', "spurious wakeup in timedwait");
+        *old_futex = (uint32_t)atomic_load_explicit(&c->signal_seq, memory_order_relaxed);
+        return 1;
+    }
+
+    int err = -futex_ret;
+    switch (err) {
+        case ETIMEDOUT:
+            LOWLAT_COND_DEBUG_EVENT('t', "futex timed out");
+            return ETIMEDOUT;
+        case EINTR:
+            LOWLAT_COND_DEBUG_EVENT('I', "futex interrupted");
+            *old_futex = (uint32_t)atomic_load_explicit(&c->signal_seq, memory_order_relaxed);
+            pthread_testcancel();
+            return 1;
+        case EAGAIN: {
+            uint64_t cur_seq = atomic_load_explicit(&c->signal_seq, memory_order_acquire);
+            if (cur_seq != old_seq) {
+                LOWLAT_COND_DEBUG_EVENT('A', "futex EAGAIN with seq change");
+                return 0;
+            }
+            LOWLAT_COND_DEBUG_EVENT('a', "futex EAGAIN but seq unchanged");
+            *old_futex = (uint32_t)cur_seq;
+            return 1;
+        }
+        default:
+            LOWLAT_COND_DEBUG_EVENT('E', "futex error %d", err);
+            return -err;
+    }
+}
+
+static int timedwait_futex_iter(lowlat_cond_t *c, uint64_t old_seq,
+                                 uint32_t *old_futex, timeout_state_t *ts)
+{
+    struct timespec remaining;
+    int dl = timedwait_deadline_check(c, old_seq, ts, &remaining);
+    if (dl >= 0) {
+        return dl;
+    }
+
+    pthread_testcancel();
+
+    int futex_ret = futex_wait_atomic((atomic_int*)&c->signal_seq,
+                                      (int)*old_futex, &remaining, c->pshared);
+
+    return timedwait_process_futex(c, old_seq, old_futex, futex_ret);
+}
+
+static int timedwait_futex_phase(lowlat_cond_t *c, uint64_t old_seq,
+                                  uint32_t *old_futex, timeout_state_t *ts)
+{
+    int ret = 1;
+    while (ret > 0)
+        ret = timedwait_futex_iter(c, old_seq, old_futex, ts);
+
+    if (ret == 0) {
+#ifdef LOWLAT_COND_SPIN_ADJUST
+        lowlat_cond_adjust_spin(c, 0);
+#endif
+        return 0;
+    }
+    if (ret == ETIMEDOUT) {
+        return ETIMEDOUT;
+    }
+    return -ret;
+}
+
+static int timedwait_core(lowlat_cond_t *c, const struct timespec *abstime,
+                          uint64_t old_seq, cleanup_arg_t *ca)
+{
+    int use_hw = 0;
+    uint64_t target_cnt = 0, freq = 0;
+    int hw_ret = timedwait_hw_init(c, abstime, &use_hw, &target_cnt, &freq);
+    if (hw_ret != 0) {
+        return hw_ret;
+    }
+
+    timeout_state_t ts;
+    timeout_init(&ts, use_hw, c->clock_id, abstime, target_cnt, freq);
+
+    int spin_res = timedwait_spin_phase(c, old_seq, &ts);
+    if (spin_res >= 0) {
+        return spin_res;
+    }
+
+    LOWLAT_COND_DEBUG_EVENT('F', "spin expired, entering futex timed wait");
+    /*
+    * 必须严格保证下面的执行顺序：
+    *   1. 原子递增 waiter_count
+    *   2. 设置 enrolled = 1
+    *
+    * 这两条语句之间 **绝对不能** 插入任何可能成为取消点的函数调用
+    * （如 pthread_testcancel、futex、write 等），也不能插入可能引发
+    * 线程取消的宏或内联函数。
+    *
+    * 原因：
+    *   - 若在递增后、置位前发生线程取消，清理函数 lowlat_cond_wait_cleanup
+    *     会检查 enrolled 标志，此时 enrolled == 0，导致它 **不会** 递减
+    *     waiter_count，从而造成 waiter_count 永久泄漏，后续 destroy
+    *     会永远返回 EBUSY。
+    *
+    * 如果将来需要在此区间增加取消点，必须同步重构 enrolled 与
+    * waiter_count 的同步逻辑，确保清理函数能安全处理中间状态。
+    */
+    atomic_fetch_add_explicit(&c->waiter_count, 1, memory_order_acq_rel);
+    ca->enrolled = 1;
+    /* 边界条件：同 pthread_cond_wait，递增 waiter_count 后检查 magic，
+     * 防止在自旋期间条件变量已被销毁的情况下继续 futex_wait。 */
+    if (atomic_load_explicit(&c->magic, memory_order_acquire) != LOWLAT_COND_INITED) {
+        return EINVAL;
+    }
+    if (old_seq != atomic_load_explicit(&c->signal_seq, memory_order_acquire)) {
+        LOWLAT_COND_DEBUG_EVENT('S', "seq changed before futex, exiting");
+#ifdef LOWLAT_COND_SPIN_ADJUST
+        lowlat_cond_adjust_spin(c, 1);
+#endif
+        return 0;
+    }
+
+    uint32_t old_futex = (uint32_t)old_seq;
+    int fret = timedwait_futex_phase(c, old_seq, &old_futex, &ts);
+    return fret;
+}
+
+/* ============================================================================
+ * pthread_cond_timedwait
+ * ============================================================================ */
+int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
+                           const struct timespec *abstime)
+{
+    LOWLAT_COND_DEBUG("timedwait enter cond=%p mutex=%p abstime=%p",
+                  (void*)cond, (void*)mutex, (void*)abstime);
+    lowlat_cond_t * volatile c;
+    int res;
+    lowlat_cond_t *c_tmp = NULL;
+    int early = timedwait_precheck(cond, mutex, abstime, &c_tmp);
+    c = c_tmp;
+    if (early != 0) {
+        return (early == LOWLAT_COND_BYPASS_HANDLED) ? 0 : early;
+    }
+
+#ifdef LOWLAT_COND_SAFE_DESTROY
+    /* SAFE_DESTROY：若条件变量正在销毁，拒绝进入等待 */
+    if (atomic_load_explicit(&c->magic, memory_order_acquire) == LOWLAT_COND_DESTROYING) {
+        LOWLAT_COND_DEBUG("timedwait exit (destroying) -> EINVAL");
+        return EINVAL;
+    }
+#endif
+
+    /* 保存当前序列号快照 */
+    uint64_t old_seq = atomic_load_explicit(&c->signal_seq, memory_order_relaxed);
+
+    /* 初始化清理参数 */
+    cleanup_arg_t ca = { .cond = c, .mutex = mutex, .enrolled = 0, .nusers_adjusted = 0
+#ifdef LOWLAT_COND_SAFE_DESTROY
+        , .active_refs_adjusted = 0
+#endif
+    };
+    /* __nusers 补偿：同 pthread_cond_wait，详见 wait 中的注释 */
+    ++mutex->__data.__nusers;
+    ca.nusers_adjusted = 1;
+
+#ifdef LOWLAT_COND_SAFE_DESTROY
+    /* SAFE_DESTROY：递增 active_refs，标记当前线程在 wait 函数内部 */
+    atomic_fetch_add_explicit(&c->active_refs, 1, memory_order_relaxed);
+    ca.active_refs_adjusted = 1;
+#endif
+
+    pthread_cleanup_push(lowlat_cond_wait_cleanup, &ca);
+    pthread_mutex_unlock(mutex);
+
+    /* 核心等待逻辑：自旋 → futex（带超时） */
+    res = timedwait_core(c, abstime, old_seq, &ca);
+
+#ifdef LOWLAT_COND_SAFE_DESTROY
+    /* SAFE_DESTROY：唤醒后检查是否正在销毁 */
+    if (res == 0) {
+        if (atomic_load_explicit(&c->magic, memory_order_acquire) == LOWLAT_COND_DESTROYING)
+            res = EINVAL;
+    }
+#endif
+
+    pthread_cleanup_pop(0);
+    /* 递减 waiter_count */
+    if (ca.enrolled) {
+        atomic_fetch_sub_explicit(&c->waiter_count, 1, memory_order_release);
+    }
+
+#ifdef LOWLAT_COND_SAFE_DESTROY
+    /* SAFE_DESTROY：递减 active_refs，通知 destroy 线程 */
+    if (ca.active_refs_adjusted) {
+        atomic_fetch_sub_explicit(&c->active_refs, 1, memory_order_release);
+        ca.active_refs_adjusted = 0;
+    }
+#endif
+
+    /* 回滚互斥量 nusers 计数：同 pthread_cond_wait，lock 已递增 __nusers，
+     * 需抵消 unlock 前的补偿递增 */
+    if (ca.nusers_adjusted) {
+        --mutex->__data.__nusers;
+        ca.nusers_adjusted = 0;
+    }
+    /* POSIX 要求：timedwait 返回时互斥量必须被重新锁定 */
+    int mret = pthread_mutex_lock(mutex);
+    trace_record("pthread_cond_timedwait", 0);
+    LOWLAT_COND_DEBUG("timedwait exit -> %d (enrolled=%d)", res ? res : mret, ca.enrolled);
+    return res ? res : mret;
+}
+
+/* ============================================================================
+ * pthread_cond_signal
+ * ============================================================================ */
+int pthread_cond_signal(pthread_cond_t *cond)
+{
+    LOWLAT_COND_DEBUG("signal enter cond=%p", (void*)cond);
+#ifdef LOWLAT_COND_THREAD_WHITELIST
+    if (!is_thread_in_whitelist()) {
+        ensure_dlsym_init();
+        int ret = orig_pthread_cond_signal(cond);
+        LOWLAT_COND_DEBUG("signal exit (whitelist bypass) -> %d", ret);
+        return ret;
+    }
+#endif
+
+#ifdef LOWLAT_COND_STRICT_CHECKS
+    if (cond == NULL || (uintptr_t)cond < LOWLAT_COND_MIN_VALID_ADDR) {
+        LOWLAT_COND_DEBUG("signal exit (invalid addr) -> EINVAL");
+        return EINVAL;
+    }
+#endif
+
+    lowlat_cond_t *c = (lowlat_cond_t *)cond;
+    int ret = lowlat_cond_validate(cond);
+    if (ret != 0) {
+        LOWLAT_COND_DEBUG("signal exit (validate) -> %d", ret);
+        return ret;
+    }
+
+    /* 原子递增序列号：自旋阶段线程通过 acquire 读取感知变化 */
+    uint64_t old_val = atomic_fetch_add_explicit(&c->signal_seq, 1,
+                                                 memory_order_release);
+
+    int wc = atomic_load_explicit(&c->waiter_count, memory_order_acquire);
+    if (wc > 0) {
+        /* 仅当有 futex 等待者时才发起系统调用唤醒 */
+        futex_wake_atomic((atomic_int*)&c->signal_seq, 1, c->pshared);
+        LOWLAT_COND_DEBUG_EVENT('w', "wake one, waiters=%d", wc);
+    } else {
+        LOWLAT_COND_DEBUG_EVENT('0', "no waiters to wake");
+    }
+
+    /* 低 32 位回绕保护：futex 字溢出归零时，所有等待者的 futex_wait
+     * 会因值不匹配返回 EAGAIN，需广播唤醒确保不遗漏。
+     *
+     * 边界条件分析：
+     *   - 回绕本身不会导致死锁：futex_wake 按地址匹配而非值匹配，
+     *     即使低 32 位归零，之前的 futex_wake 仍能唤醒等待者。
+     *   - 但回绕瞬间存在窗口：signal 递增后低 32 位为 0，而等待者
+     *     持有的 old_futex 也是 0（来自上一轮），futex_wait 会因
+     *     值匹配成功而入队，但此时信号已发出，造成"刚入队就错过"。
+     *   - 广播唤醒确保这些等待者被及时唤醒，而非等到下一次 signal。
+     *   - 使用 __builtin_expect 标记为冷路径，回绕约每 2^32 次 signal
+     *     才发生一次。 */
+    if (__builtin_expect((uint32_t)(old_val + 1) == 0, 0)) {
+        if (atomic_load_explicit(&c->waiter_count, memory_order_acquire) > 0) {
+            futex_wake_atomic((atomic_int*)&c->signal_seq, INT_MAX, c->pshared);
+            LOWLAT_COND_DEBUG_EVENT('R', "ROLLOVER BROADCAST detected, waking all waiters");
+        }
+    }
+
+    trace_record("pthread_cond_signal", 1);
+    LOWLAT_COND_DEBUG("signal exit -> 0");
+    return 0;
+}
+
+/* ============================================================================
+ * pthread_cond_broadcast
+ * ============================================================================ */
+int pthread_cond_broadcast(pthread_cond_t *cond)
+{
+    LOWLAT_COND_DEBUG("broadcast enter cond=%p", (void*)cond);
+#ifdef LOWLAT_COND_THREAD_WHITELIST
+    if (!is_thread_in_whitelist()) {
+        ensure_dlsym_init();
+        int ret = orig_pthread_cond_broadcast(cond);
+        LOWLAT_COND_DEBUG("broadcast exit (whitelist bypass) -> %d", ret);
+        return ret;
+    }
+#endif
+
+#ifdef LOWLAT_COND_STRICT_CHECKS
+    if (cond == NULL || (uintptr_t)cond < LOWLAT_COND_MIN_VALID_ADDR) {
+        LOWLAT_COND_DEBUG("broadcast exit (invalid addr) -> EINVAL");
+        return EINVAL;
+    }
+#endif
+
+    lowlat_cond_t *c = (lowlat_cond_t *)cond;
+    int ret = lowlat_cond_validate(cond);
+    if (ret != 0) {
+        LOWLAT_COND_DEBUG("broadcast exit (validate) -> %d", ret);
+        return ret;
+    }
+
+    /* 原子递增序列号：一次递增足以使所有等待者感知变化 */
+    atomic_fetch_add_explicit(&c->signal_seq, 1, memory_order_release);
+
+    int wc = atomic_load_explicit(&c->waiter_count, memory_order_acquire);
+    if (wc > 0) {
+        /* INT_MAX 唤醒所有 futex 等待者 */
+        futex_wake_atomic((atomic_int*)&c->signal_seq, INT_MAX, c->pshared);
+        LOWLAT_COND_DEBUG_EVENT('B', "broadcast wake all, waiters=%d", wc);
+    } else {
+        LOWLAT_COND_DEBUG_EVENT('0', "no waiters to broadcast");
+    }
+
+    trace_record("pthread_cond_broadcast", 1);
+    LOWLAT_COND_DEBUG("broadcast exit -> 0");
+    return 0;
+}
