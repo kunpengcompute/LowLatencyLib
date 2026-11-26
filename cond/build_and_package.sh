@@ -95,8 +95,14 @@ if [ ! -f liblowlatcond_trace.so ]; then
     exit 1
 fi
 
+if [ ! -f ../LICENSE ]; then
+    echo -e "${RED}✗ 许可证文件不存在：../LICENSE${NC}"
+    exit 1
+fi
+
 print_title "打包库文件"
-tar -czf liblowlatcond.tar.gz liblowlatcond.so liblowlatcond_debug.so liblowlatcond_trace.so liblowlatcond_asan.so liblowlatcond_ubsan.so
+# Mulan PSL v2 第 4 条要求分发时随附许可证副本，故将 LICENSE 一并打入包中
+tar -czf liblowlatcond.tar.gz liblowlatcond.so liblowlatcond_debug.so liblowlatcond_trace.so liblowlatcond_asan.so liblowlatcond_ubsan.so -C .. LICENSE
 if [ $? -eq 0 ]; then
     echo -e "${GREEN}✓ 打包成功${NC}"
     echo -e "${GREEN}✓ 生成文件：liblowlatcond.tar.gz${NC}"

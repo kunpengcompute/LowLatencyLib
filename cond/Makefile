@@ -85,6 +85,7 @@ ubsan:
 
 install: $(TARGET)
 	sudo cp $(TARGET) /usr/local/lib/
+	sudo install -D -m 644 ../LICENSE /usr/local/share/licenses/liblowlatcond/LICENSE
 	sudo ldconfig
 
 .PHONY: all clean install both release debug trace asan ubsan
