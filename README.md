@@ -98,3 +98,6 @@ LOWLAT_COND_TRACE=1 LD_PRELOAD=./liblowlatcond_trace.so ./your_app
 python3 parse_trace.py        # 生成 output_compact.csv
 ```
 
+## 许可证
+
+本项目采用木兰宽松许可证，第 2 版（Mulan PSL v2），详见 [LICENSE](LICENSE)。
